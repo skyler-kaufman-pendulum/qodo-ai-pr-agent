@@ -30,6 +30,21 @@ from pr_agent.servers.help import HelpMessage
 from pr_agent.tools.pr_description import insert_br_after_x_chars
 
 
+def format_code_suggestions_failure_message(exc: BaseException, max_message_len: int = 4000) -> str:
+    """Body for the PR comment when code suggestions fail (type + message, truncated)."""
+    name = type(exc).__name__
+    msg = str(exc).strip() or "(no message)"
+    if len(msg) > max_message_len:
+        msg = msg[:max_message_len].rstrip() + "\n\n_(truncated)_"
+    # Avoid breaking GitHub fenced blocks if the API echoes markdown-like text
+    msg = msg.replace("```", "'''")
+    return (
+        "## Failed to generate code suggestions\n\n"
+        f"**{name}**\n\n"
+        f"```text\n{msg}\n```"
+    )
+
+
 class PRCodeSuggestions:
     def __init__(self, pr_url: str, cli_mode=False, args: list = None,
                  ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler):
@@ -193,14 +208,29 @@ class PRCodeSuggestions:
             get_logger().error(f"Failed to generate code suggestions for PR, error: {e}",
                                artifact={"traceback": traceback.format_exc()})
             if get_settings().config.publish_output:
+                fail_body = format_code_suggestions_failure_message(e)
                 if self.progress_response:
-                    self.progress_response.delete()
+                    try:
+                        self.git_provider.edit_comment(self.progress_response, body=fail_body)
+                    except Exception as edit_err:
+                        get_logger().exception(
+                            f"Failed to post failure on progress comment, error: {edit_err}")
+                        try:
+                            self.progress_response.delete()
+                        except Exception:
+                            pass
+                        try:
+                            self.git_provider.publish_comment(fail_body)
+                        except Exception as publish_err:
+                            get_logger().exception(
+                                f"Failed to publish failure comment, error: {publish_err}")
                 else:
                     try:
                         self.git_provider.remove_initial_comment()
-                        self.git_provider.publish_comment(f"Failed to generate code suggestions for PR")
-                    except Exception as e:
-                        get_logger().exception(f"Failed to update persistent review, error: {e}")
+                        self.git_provider.publish_comment(fail_body)
+                    except Exception as publish_err:
+                        get_logger().exception(
+                            f"Failed to update persistent review, error: {publish_err}")
 
     async def add_self_review_text(self, pr_body):
         text = get_settings().pr_code_suggestions.code_suggestions_self_review_text
